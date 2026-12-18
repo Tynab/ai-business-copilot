@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
+import { buildTargetUrl, forwardRequestHeaders, forwardResponseHeaders } from "@/lib/proxy";
+
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 180;
@@ -9,18 +11,14 @@ type RouteContext = { params: Promise<{ path: string[] }> };
 async function proxy(request: NextRequest, context: RouteContext) {
   const { path } = await context.params;
   const backend = process.env.BACKEND_INTERNAL_URL ?? "http://localhost:8000";
-  const target = new URL(`/api/${path.join("/")}`, backend);
-  target.search = request.nextUrl.search;
-
-  const headers = new Headers(request.headers);
-  headers.delete("host");
-  headers.delete("content-length");
+  const target = buildTargetUrl(path, request.nextUrl.search, backend);
+  if (!target) return NextResponse.json({ detail: "Đường dẫn API không hợp lệ." }, { status: 400 });
 
   try {
     const hasBody = !["GET", "HEAD"].includes(request.method);
     const response = await fetch(target, {
       method: request.method,
-      headers,
+      headers: forwardRequestHeaders(request.headers),
       body: hasBody ? await request.arrayBuffer() : undefined,
       cache: "no-store",
       redirect: "manual",
@@ -30,7 +28,7 @@ async function proxy(request: NextRequest, context: RouteContext) {
     return new Response(response.body, {
       status: response.status,
       statusText: response.statusText,
-      headers: response.headers,
+      headers: forwardResponseHeaders(response.headers),
     });
   } catch (error) {
     const timedOut = error instanceof DOMException && error.name === "TimeoutError";

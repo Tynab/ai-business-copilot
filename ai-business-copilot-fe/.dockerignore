@@ -5,3 +5,6 @@ node_modules
 .next
 npm-debug.log*
 *.tsbuildinfo
+coverage
+tests
+.env.local
