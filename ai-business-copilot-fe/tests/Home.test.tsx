@@ -95,6 +95,53 @@ describe("Home", () => {
     expect(await screen.findByRole("heading", { name: "Đăng nhập vào Orbit" })).toBeInTheDocument();
   });
 
+  it("returns to the login screen when any request reports an expired session", async () => {
+    vi.spyOn(api, "me").mockResolvedValue(ADMIN);
+    vi.spyOn(api, "dashboard").mockRejectedValue(new ApiError("Lỗi máy chủ", 500));
+    vi.spyOn(api, "tasks").mockRejectedValue(new ApiError("Hết phiên", 401));
+    render(<Home />);
+    expect(await screen.findByRole("heading", { name: "Đăng nhập vào Orbit" })).toBeInTheDocument();
+  });
+
+  it("drops a load that finishes after logout so the next user never sees it", async () => {
+    vi.spyOn(api, "me").mockResolvedValue(ADMIN);
+    let finishOldLoad: (tasks: never[]) => void = () => {};
+    const tasks = vi
+      .spyOn(api, "tasks")
+      .mockImplementationOnce(() => new Promise((resolve) => (finishOldLoad = resolve as never)))
+      .mockImplementation(() => new Promise(() => {}));
+    vi.spyOn(api, "logout").mockResolvedValue(undefined);
+    vi.spyOn(api, "login").mockResolvedValue({ ...ADMIN, id: "u2", full_name: "Bình Trần", role: "sales" });
+    render(<Home />);
+    await screen.findByText(/, Lan\./);
+    await act(async () => {
+      await userEvent.click(screen.getByRole("button", { name: "Đăng xuất" }));
+    });
+    await screen.findByRole("heading", { name: "Đăng nhập vào Orbit" });
+    await act(async () => {
+      finishOldLoad([
+        {
+          id: "old",
+          title: "Việc của người trước",
+          description: "",
+          status: "todo",
+          priority: "high",
+          due_date: "2099-01-01",
+          assignee: "Lan",
+        },
+      ] as never[]);
+    });
+
+    await userEvent.clear(screen.getByLabelText("Email công việc"));
+    await userEvent.type(screen.getByLabelText("Email công việc"), "sales@orbit.local");
+    await userEvent.type(screen.getByLabelText("Mật khẩu"), "a-password-123");
+    await userEvent.click(screen.getByRole("button", { name: /Đăng nhập/ }));
+    await screen.findByText(/, Bình\./);
+    await userEvent.click(within(screen.getByRole("navigation")).getByRole("button", { name: /Công việc/ }));
+    expect(tasks).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText("Việc của người trước")).not.toBeInTheDocument();
+  });
+
   it("signs out even if the server cannot be reached", async () => {
     vi.spyOn(api, "me").mockResolvedValue(ADMIN);
     vi.spyOn(api, "logout").mockRejectedValue(new ApiError("offline", 0));

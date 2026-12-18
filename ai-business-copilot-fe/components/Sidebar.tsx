@@ -1,11 +1,13 @@
 "use client";
 
+import { useState } from "react";
 import {
   BarChart3,
   Bell,
   Bot,
   ChevronRight,
   Command,
+  KeyRound,
   LayoutDashboard,
   ListTodo,
   LogOut,
@@ -17,6 +19,8 @@ import {
 
 import { initials } from "@/lib/format";
 import type { SessionUser, View } from "@/lib/types";
+
+import { ChangePasswordModal } from "./ChangePasswordModal";
 
 const ITEMS: { id: View; label: string; icon: LucideIcon }[] = [
   { id: "overview", label: "Tổng quan", icon: LayoutDashboard },
@@ -49,6 +53,7 @@ export function Sidebar({
   session: SessionUser;
   onLogout: () => void;
 }) {
+  const [changingPassword, setChangingPassword] = useState(false);
   return (
     <>
       <aside className={`sidebar ${open ? "open" : ""}`}>
@@ -89,15 +94,21 @@ export function Sidebar({
             Bắt đầu <ChevronRight size={15} />
           </button>
         </div>
-        <button className="profile" onClick={onLogout} title="Đăng xuất" aria-label="Đăng xuất">
-          <div className="avatar small">{initials(session.full_name)}</div>
-          <div>
-            <strong>{session.full_name}</strong>
-            <span>{ROLE_LABEL[session.role] ?? session.role}</span>
-          </div>
-          <LogOut size={16} />
-        </button>
+        <div className="profile-row">
+          <button className="profile" onClick={onLogout} title="Đăng xuất" aria-label="Đăng xuất">
+            <div className="avatar small">{initials(session.full_name)}</div>
+            <div>
+              <strong>{session.full_name}</strong>
+              <span>{ROLE_LABEL[session.role] ?? session.role}</span>
+            </div>
+            <LogOut size={16} />
+          </button>
+          <button className="icon-button" onClick={() => setChangingPassword(true)} title="Đổi mật khẩu" aria-label="Đổi mật khẩu">
+            <KeyRound size={16} />
+          </button>
+        </div>
       </aside>
+      {changingPassword && <ChangePasswordModal onClose={() => setChangingPassword(false)} />}
       {open && <button className="sidebar-overlay" onClick={close} aria-label="Đóng menu" />}
     </>
   );

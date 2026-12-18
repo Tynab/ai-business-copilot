@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { AlertTriangle, CalendarDays, CheckCircle2, Loader2, X } from "lucide-react";
 
-import { api } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
 import { localISODate, priorityLabel } from "@/lib/format";
 import type { ApprovalProposal, BusinessTask, TaskPriority } from "@/lib/types";
 
@@ -12,11 +12,14 @@ export function ApprovalModal({
   onClose,
   onApproved,
   onRejected,
+  onAlreadyHandled,
 }: {
   approval: ApprovalProposal;
   onClose: () => void;
   onApproved: (task: BusinessTask) => void;
   onRejected: () => void;
+  /** The server says someone already approved or rejected this proposal. */
+  onAlreadyHandled: () => void;
 }) {
   const initial = approval.payload;
   const [title, setTitle] = useState(String(initial.title ?? "Follow-up khách hàng"));
@@ -43,8 +46,7 @@ export function ApprovalModal({
     }
     setSubmitting(true);
     try {
-      const response = await api.executeApproval(approval.action, {
-        ...initial,
+      const response = await api.executeApproval(approval.id, {
         title: title.trim(),
         description: description.trim(),
         assignee: assignee.trim(),
@@ -53,6 +55,10 @@ export function ApprovalModal({
       });
       onApproved(response.task);
     } catch (requestError) {
+      if (requestError instanceof ApiError && requestError.status === 409) {
+        onAlreadyHandled();
+        return;
+      }
       setError(requestError instanceof Error ? requestError.message : "Không thể tạo công việc.");
     } finally {
       setSubmitting(false);
@@ -63,9 +69,13 @@ export function ApprovalModal({
     setError("");
     setSubmitting(true);
     try {
-      await api.rejectApproval(approval.action, initial);
+      await api.rejectApproval(approval.id);
       onRejected();
     } catch (requestError) {
+      if (requestError instanceof ApiError && requestError.status === 409) {
+        onAlreadyHandled();
+        return;
+      }
       setError(requestError instanceof Error ? requestError.message : "Không thể từ chối đề xuất.");
     } finally {
       setSubmitting(false);

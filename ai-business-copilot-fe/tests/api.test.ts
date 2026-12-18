@@ -54,13 +54,19 @@ describe("api client", () => {
     await expect(api.logout()).resolves.toBeUndefined();
   });
 
-  it("posts approval rejections with their payload", async () => {
-    fetchMock.mockResolvedValue(jsonResponse({ status: "rejected", message: "ok" }));
-    await api.rejectApproval("create_follow_up_task", { customer_id: "c1" });
-    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
-      action: "create_follow_up_task",
-      payload: { customer_id: "c1" },
-      reason: "",
-    });
+  it("refers to stored proposals by id", async () => {
+    fetchMock.mockImplementation(async () => jsonResponse({ status: "ok", message: "ok" }));
+    await api.rejectApproval("a1");
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ approval_id: "a1", reason: "" });
+    await api.executeApproval("a1", { priority: "low" });
+    expect(fetchMock.mock.calls[1][0]).toContain("/approvals/execute");
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ approval_id: "a1", changes: { priority: "low" } });
+  });
+
+  it("posts a password change", async () => {
+    fetchMock.mockResolvedValue(new Response(null, { status: 204 }));
+    await api.changePassword("old-password", "new-password-123");
+    expect(fetchMock.mock.calls[0][0]).toContain("/auth/password");
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ current_password: "old-password", new_password: "new-password-123" });
   });
 });
