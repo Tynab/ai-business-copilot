@@ -2248,3 +2248,30 @@ td {
 .login-card h2 {
   font-weight: 800;
 }
+
+/* Profile button and change-password button share the sidebar footer. */
+.profile-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-top: 1px solid #28252d;
+  padding-top: 17px;
+}
+.profile-row .profile {
+  flex: 1;
+  min-width: 0;
+  border-top: none;
+  padding-top: 0;
+}
+.profile-row .icon-button {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  background: transparent;
+  border-color: #28252d;
+  color: #b9b3c2;
+}
+.profile-row .icon-button:hover {
+  color: #ffffff;
+  border-color: #3a3640;
+}

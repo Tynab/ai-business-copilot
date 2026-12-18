@@ -11,6 +11,7 @@ const RESPONSE: CopilotResponse = {
   traces: [{ tool: "list_overdue_tasks", arguments: {}, result: "[]" }],
   visualizations: [{ type: "kpi", title: "Tổng quan", data: [{ label: "Quá hạn", value: 1 }] }],
   approval: {
+    id: "a1",
     action: "create_follow_up_task",
     reason: "Tạo việc follow-up",
     payload: { customer_id: "c1", title: "Follow-up", description: "Gọi", assignee: "An", due_date: "2099-01-01", priority: "high" },
@@ -63,5 +64,20 @@ describe("Copilot", () => {
     await userEvent.click(screen.getByRole("button", { name: /Phê duyệt/ }));
     expect(onTaskCreated).toHaveBeenCalled();
     expect(await screen.findByText(/Đã phê duyệt và tạo công việc/)).toBeInTheDocument();
+    // The proposal is settled: it cannot be approved a second time.
+    expect(screen.getByText("Đã phê duyệt")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Kiểm tra" })).not.toBeInTheDocument();
+  });
+
+  it("settles a proposal that was already handled elsewhere", async () => {
+    vi.spyOn(api, "copilot").mockResolvedValue(RESPONSE);
+    vi.spyOn(api, "rejectApproval").mockRejectedValue(new ApiError("Đề xuất này đã được xử lý trước đó", 409));
+    render(<Copilot userName="Lan" canApprove onTaskCreated={vi.fn()} />);
+    await userEvent.type(screen.getByLabelText("Câu hỏi cho Copilot"), "Tạo follow-up{Enter}");
+    await userEvent.click(await screen.findByRole("button", { name: "Kiểm tra" }));
+    await userEvent.click(screen.getByRole("button", { name: "Từ chối" }));
+    expect(await screen.findByText("Đã được xử lý trước đó")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Kiểm tra" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 });

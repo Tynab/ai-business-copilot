@@ -10,6 +10,7 @@ import os
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
 
@@ -24,6 +25,9 @@ PLACEHOLDER_SECRETS = {
     "local-development-secret-change-me",
 }
 MIN_SECRET_LENGTH = 32
+DEFAULT_BUSINESS_TIMEZONE = "Asia/Ho_Chi_Minh"
+# Demo roles other than admin; admin uses SEED_USER_PASSWORD.
+DEMO_ROLES = ("manager", "sales", "viewer")
 
 
 @dataclass(frozen=True)
@@ -38,8 +42,14 @@ class Settings:
     seed_demo_data: bool
     seed_user_password: str | None
     seed_password_generated: bool
+    demo_user_passwords: dict[str, str]
     login_max_attempts: int
     login_window_seconds: int
+    business_timezone: str
+    copilot_max_requests: int
+    copilot_window_seconds: int
+    copilot_max_concurrency: int
+    copilot_deadline_seconds: float
 
     @property
     def is_production(self) -> bool:
@@ -65,6 +75,19 @@ def _as_int(values: Mapping[str, str], key: str, default: int, minimum: int = 1)
     return parsed
 
 
+def _as_float(values: Mapping[str, str], key: str, default: float) -> float:
+    raw = values.get(key, "").strip()
+    if not raw:
+        return default
+    try:
+        parsed = float(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{key} phải là một số") from exc
+    if parsed <= 0:
+        raise RuntimeError(f"{key} phải lớn hơn 0")
+    return parsed
+
+
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     values = os.environ if env is None else env
     environment = values.get("APP_ENV", "development").strip().lower() or "development"
@@ -86,15 +109,21 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         seed_password = secrets.token_urlsafe(12)
         seed_password_generated = True
 
+    # Each demo role gets its own password: a shared one would let anyone holding
+    # the viewer login sign in as admin. Unset ones are generated and logged once.
+    demo_passwords = {role: values.get(f"SEED_PASSWORD_{role.upper()}", "").strip() for role in DEMO_ROLES}
+
+    business_timezone = values.get("BUSINESS_TIMEZONE", "").strip() or DEFAULT_BUSINESS_TIMEZONE
+    try:
+        ZoneInfo(business_timezone)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise RuntimeError(f"BUSINESS_TIMEZONE không hợp lệ: {business_timezone}") from exc
+
     origins = tuple(
         origin.strip().rstrip("/") for origin in values.get("FRONTEND_ORIGIN", "http://localhost:3000").split(",") if origin.strip()
     )
 
-    timeout_raw = values.get("OPENAI_TIMEOUT_SECONDS", "").strip()
-    try:
-        openai_timeout = float(timeout_raw) if timeout_raw else 60.0
-    except ValueError as exc:
-        raise RuntimeError("OPENAI_TIMEOUT_SECONDS phải là một số") from exc
+    openai_timeout = _as_float(values, "OPENAI_TIMEOUT_SECONDS", 30.0)
 
     return Settings(
         environment=environment,
@@ -107,8 +136,14 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         seed_demo_data=_as_bool(values.get("SEED_DEMO_DATA"), True),
         seed_user_password=seed_password,
         seed_password_generated=seed_password_generated,
+        demo_user_passwords=demo_passwords,
         login_max_attempts=_as_int(values, "LOGIN_MAX_ATTEMPTS", 5),
         login_window_seconds=_as_int(values, "LOGIN_WINDOW_SECONDS", 15 * 60),
+        business_timezone=business_timezone,
+        copilot_max_requests=_as_int(values, "COPILOT_MAX_REQUESTS", 20),
+        copilot_window_seconds=_as_int(values, "COPILOT_WINDOW_SECONDS", 10 * 60),
+        copilot_max_concurrency=_as_int(values, "COPILOT_MAX_CONCURRENCY", 4),
+        copilot_deadline_seconds=_as_float(values, "COPILOT_DEADLINE_SECONDS", 90.0),
     )
 
 

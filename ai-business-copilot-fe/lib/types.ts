@@ -47,6 +47,8 @@ export interface BusinessTask {
 }
 
 export interface ApprovalProposal {
+  /** Server-side id of the stored proposal. */
+  id: string;
   action: string;
   payload: Record<string, unknown>;
   reason: string;
@@ -65,6 +67,14 @@ export interface Visualization {
   description?: string | null;
   unit?: string | null;
   data: { label: string; value: number; unit?: string }[];
+}
+
+export interface ApprovalChanges {
+  title?: string;
+  description?: string;
+  assignee?: string;
+  due_date?: string;
+  priority?: TaskPriority;
 }
 
 export interface ApprovalExecuteResponse {

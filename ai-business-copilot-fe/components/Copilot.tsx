@@ -5,12 +5,19 @@ import { AlertTriangle, Bot, Command, Send, Sparkles } from "lucide-react";
 
 import { api } from "@/lib/api";
 import { firstName } from "@/lib/format";
-import type { ApprovalProposal, BusinessTask, CopilotResponse } from "@/lib/types";
+import type { BusinessTask, CopilotResponse } from "@/lib/types";
 
 import { ApprovalModal } from "./ApprovalModal";
 import { VisualizationRenderer } from "./VisualizationRenderer";
 
 type ChatEntry = { id: number; role: "user" | "assistant"; text: string; response?: CopilotResponse };
+type ApprovalOutcome = "approved" | "rejected" | "handled";
+
+const OUTCOME_LABEL: Record<ApprovalOutcome, string> = {
+  approved: "Đã phê duyệt",
+  rejected: "Đã từ chối",
+  handled: "Đã được xử lý trước đó",
+};
 
 export const COPILOT_SUGGESTIONS = [
   "Tóm tắt tình hình doanh nghiệp",
@@ -32,7 +39,11 @@ export function Copilot({
   const endRef = useRef<HTMLDivElement>(null);
   const [message, setMessage] = useState("");
   const [loading, setLoading] = useState(false);
-  const [approvalToReview, setApprovalToReview] = useState<ApprovalProposal>();
+  // Id of the chat entry whose proposal is open for review.
+  const [reviewing, setReviewing] = useState<number>();
+  // A proposal can be settled once; afterwards its entry shows the outcome instead of a button.
+  const [outcomes, setOutcomes] = useState<Record<number, ApprovalOutcome>>({});
+
   const [history, setHistory] = useState<ChatEntry[]>(() => [
     {
       id: 0,
@@ -40,6 +51,14 @@ export function Copilot({
       text: `Chào ${firstName(userName)}! Tôi có thể phân tích KPI, tìm khách hàng lâu chưa liên hệ hoặc kiểm tra công việc quá hạn. Bạn muốn bắt đầu từ đâu?`,
     },
   ]);
+
+  const reviewedEntry = history.find((item) => item.id === reviewing);
+  const approvalToReview = reviewedEntry?.response?.approval ?? undefined;
+
+  const settle = (outcome: ApprovalOutcome) => {
+    if (reviewing !== undefined) setOutcomes((current) => ({ ...current, [reviewing]: outcome }));
+    setReviewing(undefined);
+  };
 
   const push = (entry: Omit<ChatEntry, "id">) => setHistory((current) => [...current, { ...entry, id: nextId.current++ }]);
 
@@ -111,10 +130,12 @@ export function Copilot({
                   <div className="approval">
                     <AlertTriangle size={17} />
                     <div>
-                      <strong>{canApprove ? "Cần phê duyệt" : "Chờ quản lý phê duyệt"}</strong>
+                      <strong>
+                        {outcomes[item.id] ? OUTCOME_LABEL[outcomes[item.id]] : canApprove ? "Cần phê duyệt" : "Chờ quản lý phê duyệt"}
+                      </strong>
                       <span>{item.response.approval.reason}</span>
                     </div>
-                    {canApprove && <button onClick={() => setApprovalToReview(item.response?.approval ?? undefined)}>Kiểm tra</button>}
+                    {canApprove && !outcomes[item.id] && <button onClick={() => setReviewing(item.id)}>Kiểm tra</button>}
                   </div>
                 )}
               </div>
@@ -164,18 +185,22 @@ export function Copilot({
       {approvalToReview && (
         <ApprovalModal
           approval={approvalToReview}
-          onClose={() => setApprovalToReview(undefined)}
+          onClose={() => setReviewing(undefined)}
           onApproved={(task) => {
             onTaskCreated(task);
-            setApprovalToReview(undefined);
+            settle("approved");
             push({
               role: "assistant",
               text: `Đã phê duyệt và tạo công việc “${task.title}”. Bạn có thể xem công việc mới trong bảng Kanban.`,
             });
           }}
           onRejected={() => {
-            setApprovalToReview(undefined);
+            settle("rejected");
             push({ role: "assistant", text: "Đã từ chối đề xuất. Không có công việc nào được tạo." });
+          }}
+          onAlreadyHandled={() => {
+            settle("handled");
+            push({ role: "assistant", text: "Đề xuất này đã được phê duyệt hoặc từ chối trước đó, nên không tạo thêm công việc." });
           }}
         />
       )}

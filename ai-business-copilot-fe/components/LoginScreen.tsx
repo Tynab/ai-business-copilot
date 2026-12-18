@@ -114,7 +114,7 @@ export function LoginScreen({ onLogin }: { onLogin: (user: SessionUser) => void 
             <div className="demo-accounts">
               <strong>Tài khoản demo</strong>
               <span>admin / manager / sales / viewer @orbit.local</span>
-              <span>Mật khẩu là SEED_USER_PASSWORD, hoặc xem log backend khi chạy dev</span>
+              <span>Mỗi tài khoản có mật khẩu riêng: xem SEED_USER_PASSWORD, SEED_PASSWORD_* trong .env hoặc log backend</span>
             </div>
           )}
         </form>

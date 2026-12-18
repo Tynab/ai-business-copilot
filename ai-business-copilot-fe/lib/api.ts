@@ -1,4 +1,5 @@
 import type {
+  ApprovalChanges,
   ApprovalExecuteResponse,
   ApprovalRejectResponse,
   AuditLog,
@@ -68,10 +69,12 @@ export const api = {
   updateTask: (id: string, status: TaskStatus) =>
     request<BusinessTask>(`/tasks/${encodeURIComponent(id)}/status?status=${encodeURIComponent(status)}`, { method: "PATCH" }),
   copilot: (message: string) => request<CopilotResponse>("/copilot", post({ message })),
-  executeApproval: (action: string, payload: Record<string, unknown>) =>
-    request<ApprovalExecuteResponse>("/approvals/execute", post({ action, payload })),
-  rejectApproval: (action: string, payload: Record<string, unknown>, reason = "") =>
-    request<ApprovalRejectResponse>("/approvals/reject", post({ action, payload, reason })),
+  executeApproval: (approvalId: string, changes: ApprovalChanges = {}) =>
+    request<ApprovalExecuteResponse>("/approvals/execute", post({ approval_id: approvalId, changes })),
+  rejectApproval: (approvalId: string, reason = "") =>
+    request<ApprovalRejectResponse>("/approvals/reject", post({ approval_id: approvalId, reason })),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    request<void>("/auth/password", post({ current_password: currentPassword, new_password: newPassword })),
   notifications: () => request<NotificationItem[]>("/notifications"),
   auditLogs: () => request<AuditLog[]>("/audit-logs"),
   operationsReport: () => request<OperationsReport>("/reports/operations"),

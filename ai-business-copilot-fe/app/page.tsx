@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, Command, Loader2, Menu, RefreshCw, Search } from "lucide-react";
 
 import { Activity } from "@/components/Activity";
@@ -51,8 +51,14 @@ export default function Home() {
   const [refreshing, setRefreshing] = useState(false);
 
   const showAudit = session ? canApprove(session.role) : false;
+  // Only the newest load may write to state: an older response that arrives late
+  // (or one that finishes after logout) is dropped instead of overwriting newer data.
+  const loadSeq = useRef(0);
+  const loading = useRef(false);
 
   const loadData = useCallback(async () => {
+    const seq = ++loadSeq.current;
+    loading.current = true;
     setRefreshing(true);
     const results = await Promise.allSettled([
       api.dashboard(),
@@ -62,10 +68,13 @@ export default function Home() {
       api.operationsReport(),
       showAudit ? api.auditLogs() : Promise.resolve<AuditLog[]>([]),
     ]);
+    if (seq !== loadSeq.current) return;
+    loading.current = false;
     setRefreshing(false);
     const [metricResult, customerResult, taskResult, notificationResult, reportResult, auditResult] = results;
-    const failure = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
-    if (failure && isUnauthorized(failure.reason)) {
+    const failures = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+    const failure = failures[0];
+    if (failures.some((result) => isUnauthorized(result.reason))) {
       setSession(null);
       return;
     }
@@ -89,8 +98,12 @@ export default function Home() {
     if (!session) return;
     // eslint-disable-next-line react-hooks/set-state-in-effect -- loading remote data into state is the point of this effect
     void loadData();
-    const timer = window.setInterval(() => void loadData(), REFRESH_INTERVAL_MS);
-    const onFocus = () => void loadData();
+    // Background refreshes skip a turn while a load is still running.
+    const refreshInBackground = () => {
+      if (!loading.current) void loadData();
+    };
+    const timer = window.setInterval(refreshInBackground, REFRESH_INTERVAL_MS);
+    const onFocus = refreshInBackground;
     window.addEventListener("focus", onFocus);
     return () => {
       window.clearInterval(timer);
@@ -116,6 +129,10 @@ export default function Home() {
   };
 
   const logout = async () => {
+    // Discard any load still in flight so it cannot repopulate the signed-out screen.
+    loadSeq.current++;
+    loading.current = false;
+    setRefreshing(false);
     try {
       await api.logout();
     } catch {

@@ -33,6 +33,10 @@ services:
       JWT_SECRET: ${JWT_SECRET:?Đặt JWT_SECRET (ít nhất 32 ký tự) trong file .env}
       SEED_USER_PASSWORD: ${SEED_USER_PASSWORD:?Đặt SEED_USER_PASSWORD trong file .env}
       SEED_DEMO_DATA: ${SEED_DEMO_DATA:-true}
+      SEED_PASSWORD_MANAGER: ${SEED_PASSWORD_MANAGER:-}
+      SEED_PASSWORD_SALES: ${SEED_PASSWORD_SALES:-}
+      SEED_PASSWORD_VIEWER: ${SEED_PASSWORD_VIEWER:-}
+      BUSINESS_TIMEZONE: ${BUSINESS_TIMEZONE:-Asia/Ho_Chi_Minh}
       # Đặt true khi chạy sau HTTPS. Mặc định false để đăng nhập được qua http://localhost.
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
       FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:3000}
