@@ -5,8 +5,10 @@ updates:
     schedule:
       interval: weekly
     groups:
+      # Minor and patch updates come together; each major update gets its own PR,
+      # so one breaking upgrade can't hold back (or slip in with) the rest.
       python:
-        patterns: ["*"]
+        update-types: [minor, patch]
 
   - package-ecosystem: npm
     directory: /ai-business-copilot-fe
@@ -14,7 +16,12 @@ updates:
       interval: weekly
     groups:
       npm:
-        patterns: ["*"]
+        update-types: [minor, patch]
+    ignore:
+      # eslint-config-next and typescript-eslint support TypeScript below 6.1 only.
+      # Remove this once they accept a newer major.
+      - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: docker
     directories:
