@@ -1,0 +1,7 @@
+# Gitleaks: dùng bộ luật mặc định, bỏ qua giá trị giả trong thư mục test.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Giá trị giả dùng trong test"
+paths = ['''(^|/)tests/''']

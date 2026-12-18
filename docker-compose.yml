@@ -1,0 +1,65 @@
+# Chạy toàn bộ Orbit: PostgreSQL + FastAPI + Next.js.
+#   cp .env.example .env   # rồi điền JWT_SECRET, SEED_USER_PASSWORD, POSTGRES_PASSWORD
+#   docker compose up --build
+# Mở http://localhost:3000
+
+name: ai-business-copilot
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: orbit
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Đặt POSTGRES_PASSWORD trong file .env}
+      POSTGRES_DB: orbit
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    # Không mở cổng ra máy host: chỉ backend trong mạng nội bộ dùng database.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U orbit -d orbit"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build: ./ai-business-copilot-be
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      APP_ENV: production
+      JWT_SECRET: ${JWT_SECRET:?Đặt JWT_SECRET (ít nhất 32 ký tự) trong file .env}
+      SEED_USER_PASSWORD: ${SEED_USER_PASSWORD:?Đặt SEED_USER_PASSWORD trong file .env}
+      SEED_DEMO_DATA: ${SEED_DEMO_DATA:-true}
+      # Đặt true khi chạy sau HTTPS. Mặc định false để đăng nhập được qua http://localhost.
+      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:3000}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-5-mini}
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: orbit
+      DB_PASS: ${POSTGRES_PASSWORD}
+      DATABASE: orbit
+    # Chỉ mở trên máy local (Swagger: http://localhost:8000/docs).
+    ports:
+      - "127.0.0.1:8000:8000"
+
+  frontend:
+    build:
+      context: ./ai-business-copilot-fe
+      args:
+        NEXT_PUBLIC_SHOW_DEMO_ACCOUNTS: ${NEXT_PUBLIC_SHOW_DEMO_ACCOUNTS:-false}
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      BACKEND_INTERNAL_URL: http://backend:8000
+    ports:
+      - "3000:3000"
+
+volumes:
+  postgres-data:
