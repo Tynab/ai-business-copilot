@@ -1,9 +1,10 @@
 import os
 import sqlite3
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
-
+from typing import Any
 
 POSTGRES_ENV_KEYS = ("DB_HOST", "DB_PORT", "DB_USER", "DB_PASS", "DATABASE")
 
@@ -26,9 +27,7 @@ def get_database_settings(env: Mapping[str, str] | None = None) -> DatabaseSetti
 
     if configured and len(configured) != len(POSTGRES_ENV_KEYS):
         missing = [key for key, value in supplied.items() if not value]
-        raise RuntimeError(
-            "Cấu hình PostgreSQL chưa đầy đủ. Thiếu: " + ", ".join(missing)
-        )
+        raise RuntimeError("Cấu hình PostgreSQL chưa đầy đủ. Thiếu: " + ", ".join(missing))
 
     if len(configured) == len(POSTGRES_ENV_KEYS):
         try:
@@ -65,9 +64,7 @@ def connect() -> Any:
             import psycopg
             from psycopg.rows import dict_row
         except ImportError as exc:
-            raise RuntimeError(
-                "Thiếu PostgreSQL driver. Hãy chạy: pip install -r requirements.txt"
-            ) from exc
+            raise RuntimeError("Thiếu PostgreSQL driver. Hãy chạy: pip install -r requirements.txt") from exc
 
         return psycopg.connect(
             host=SETTINGS.host,
@@ -79,12 +76,31 @@ def connect() -> Any:
             row_factory=dict_row,
         )
 
-    assert SETTINGS.sqlite_path is not None
+    if SETTINGS.sqlite_path is None:
+        raise RuntimeError("DATABASE_PATH chưa được cấu hình")
     SETTINGS.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(SETTINGS.sqlite_path)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     return connection
+
+
+@contextmanager
+def session() -> Iterator[Any]:
+    """Open a connection, commit on success, roll back on error, always close.
+
+    ``with sqlite3.connect(...)`` only manages the transaction and leaves the
+    connection open, so every request used to leak a SQLite connection.
+    """
+    connection = connect()
+    try:
+        yield connection
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 def sql(query: str) -> str:

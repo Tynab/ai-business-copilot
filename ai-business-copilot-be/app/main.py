@@ -1,80 +1,132 @@
-import os
+import logging
+from contextlib import asynccontextmanager
 from datetime import date
 from uuid import UUID
 
-from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import ValidationError
 
-load_dotenv()
-
-from . import store
-from .auth import COOKIE_NAME, authenticate, create_session_token, get_current_user, public_user, require_roles
+from . import metrics, store
+from .auth import (
+    COOKIE_NAME,
+    authenticate,
+    create_session_token,
+    get_current_user,
+    login_limiter,
+    public_user,
+    require_roles,
+    user_from_token,
+)
+from .config import SETTINGS
 from .copilot import run_copilot
 from .database import database_engine
-from .models import ApprovalExecuteRequest, ApprovalExecuteResponse, CopilotRequest, CopilotResponse, Customer, CustomerCreate, DashboardMetrics, BusinessTask, LoginRequest, TaskCreate, TaskStatus
-
-app = FastAPI(title="AI Business Copilot API", version="0.1.0")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[os.getenv("FRONTEND_ORIGIN", "http://localhost:3000")],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+from .models import (
+    ApprovalExecuteRequest,
+    ApprovalExecuteResponse,
+    ApprovalRejectRequest,
+    ApprovalRejectResponse,
+    AuditLog,
+    BusinessTask,
+    CopilotRequest,
+    CopilotResponse,
+    Customer,
+    CustomerCreate,
+    CustomerStatus,
+    DashboardMetrics,
+    FollowUpTaskPayload,
+    HealthResponse,
+    LoginRequest,
+    NotificationItem,
+    OperationsReport,
+    SessionUser,
+    TaskCreate,
+    TaskStatus,
 )
 
+APP_VERSION = "1.0.0"
+SUPPORTED_APPROVAL_ACTIONS = {"create_follow_up_task"}
+
+logging.basicConfig(level=logging.INFO)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    store.init_db()
+    yield
+
+
+app = FastAPI(title="AI Business Copilot API", version=APP_VERSION, lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=list(SETTINGS.frontend_origins),
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+    allow_headers=["Content-Type"],
+)
 
 require_writer = require_roles("admin", "manager", "sales")
 require_approver = require_roles("admin", "manager")
 
 
-@app.get("/api/health")
-def health() -> dict:
-    return {"status": "ok", "service": "AI Business Copilot", "database": database_engine()}
+@app.get("/api/health", response_model=HealthResponse)
+def health() -> HealthResponse:
+    return HealthResponse(status="ok", service="AI Business Copilot", version=APP_VERSION, database=database_engine())
 
 
-@app.post("/api/auth/login")
+@app.post("/api/auth/login", response_model=SessionUser)
 def login(payload: LoginRequest, response: Response) -> dict:
+    # Keyed by account, not IP: behind the frontend proxy every request shares one IP,
+    # and a forged X-Forwarded-For must not open a fresh budget of guesses.
+    limiter_key = payload.email.strip().lower()
+    retry_after = login_limiter.retry_after(limiter_key)
+    if retry_after:
+        raise HTTPException(
+            status_code=429,
+            detail="Đăng nhập sai quá nhiều lần. Vui lòng thử lại sau.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     user = authenticate(payload.email, payload.password)
     if not user:
+        login_limiter.register_failure(limiter_key)
         raise HTTPException(status_code=401, detail="Email hoặc mật khẩu không đúng")
+
+    login_limiter.reset(limiter_key)
     response.set_cookie(
-        key=COOKIE_NAME, value=create_session_token(user), httponly=True,
-        secure=os.getenv("SESSION_COOKIE_SECURE", "false").lower() == "true",
-        samesite="lax", max_age=8 * 60 * 60, path="/",
+        key=COOKIE_NAME,
+        value=create_session_token(user),
+        httponly=True,
+        secure=SETTINGS.session_cookie_secure,
+        samesite="lax",
+        max_age=SETTINGS.session_hours * 60 * 60,
+        path="/",
     )
     store.add_audit(user["email"], "auth.login", "user", user["id"], {"role": user["role"]})
     return public_user(user)
 
 
-@app.get("/api/auth/me")
+@app.get("/api/auth/me", response_model=SessionUser)
 def me(user: dict = Depends(get_current_user)) -> dict:
     return public_user(user)
 
 
 @app.post("/api/auth/logout", status_code=204)
-def logout(response: Response, user: dict = Depends(get_current_user)) -> None:
-    store.add_audit(user["email"], "auth.logout", "user", user["id"], {})
-    response.delete_cookie(COOKIE_NAME, path="/")
+def logout(response: Response, orbit_session: str | None = Cookie(default=None)) -> None:
+    # Clearing the cookie must work even when the session already expired.
+    user = user_from_token(orbit_session)
+    if user:
+        store.add_audit(user["email"], "auth.logout", "user", user["id"], {})
+    response.delete_cookie(COOKIE_NAME, path="/", httponly=True, secure=SETTINGS.session_cookie_secure, samesite="lax")
 
 
 @app.get("/api/dashboard", response_model=DashboardMetrics)
 def dashboard(user: dict = Depends(get_current_user)) -> DashboardMetrics:
-    customers = store.list_customers()
-    tasks = store.list_tasks()
-    open_tasks = [task for task in tasks if task.status != TaskStatus.done]
-    return DashboardMetrics(
-        revenue=sum(customer.value for customer in customers if customer.status == "active"),
-        active_customers=sum(customer.status == "active" for customer in customers),
-        at_risk_customers=sum(customer.status == "at_risk" for customer in customers),
-        open_tasks=len(open_tasks),
-        overdue_tasks=sum(task.due_date < date.today() for task in open_tasks),
-        pipeline_value=sum(customer.value for customer in customers),
-    )
+    return metrics.dashboard_metrics(store.list_customers(), store.list_tasks())
 
 
 @app.get("/api/customers", response_model=list[Customer])
-def list_customers(status: str | None = None, user: dict = Depends(get_current_user)) -> list[Customer]:
+def list_customers(status: CustomerStatus | None = None, user: dict = Depends(get_current_user)) -> list[Customer]:
     return store.list_customers(status)
 
 
@@ -90,6 +142,8 @@ def list_tasks(user: dict = Depends(get_current_user)) -> list[BusinessTask]:
 
 @app.post("/api/tasks", response_model=BusinessTask, status_code=201)
 def create_task(payload: TaskCreate, actor: dict = Depends(require_writer)) -> BusinessTask:
+    if payload.customer_id and not store.get_customer(payload.customer_id):
+        raise HTTPException(status_code=404, detail="Customer not found")
     return store.add_task(payload, actor["email"])
 
 
@@ -106,55 +160,58 @@ def copilot(payload: CopilotRequest, user: dict = Depends(get_current_user)) -> 
     return run_copilot(payload.message)
 
 
+def _validate_follow_up(request_action: str, payload: dict) -> FollowUpTaskPayload:
+    if request_action not in SUPPORTED_APPROVAL_ACTIONS:
+        raise HTTPException(status_code=400, detail="Unsupported approval action")
+    try:
+        return FollowUpTaskPayload.model_validate(payload)
+    except ValidationError as exc:
+        fields = sorted({".".join(str(part) for part in error["loc"]) for error in exc.errors()})
+        raise HTTPException(status_code=422, detail=f"Invalid fields: {', '.join(fields)}") from exc
+
+
 @app.post("/api/approvals/execute", response_model=ApprovalExecuteResponse, status_code=201)
 def execute_approval(request: ApprovalExecuteRequest, actor: dict = Depends(require_approver)) -> ApprovalExecuteResponse:
-    if request.action != "create_follow_up_task":
-        raise HTTPException(status_code=400, detail="Unsupported approval action")
-
-    payload = request.payload
-    required = ("title", "description", "assignee", "due_date", "customer_id")
-    missing = [field for field in required if not payload.get(field)]
-    if missing:
-        raise HTTPException(status_code=422, detail=f"Missing fields: {', '.join(missing)}")
-
-    try:
-        customer_id = UUID(str(payload["customer_id"]))
-        due_date = date.fromisoformat(str(payload["due_date"]))
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail="Invalid customer_id or due_date") from exc
-
-    if not any(customer.id == customer_id for customer in store.list_customers()):
+    follow_up = _validate_follow_up(request.action, request.payload)
+    if not store.get_customer(follow_up.customer_id):
         raise HTTPException(status_code=404, detail="Customer not found")
-    if due_date < date.today():
+    if follow_up.due_date < date.today():
         raise HTTPException(status_code=422, detail="Due date cannot be in the past")
 
-    task = store.add_task(TaskCreate(
-        title=str(payload["title"]),
-        description=str(payload["description"]),
-        assignee=str(payload["assignee"]),
-        due_date=due_date,
-        customer_id=customer_id,
-        priority=str(payload.get("priority", "high")),
-    ), actor["email"])
+    task = store.create_approved_task(
+        request.action,
+        follow_up.model_dump(mode="json"),
+        TaskCreate(
+            title=follow_up.title,
+            description=follow_up.description,
+            assignee=follow_up.assignee,
+            due_date=follow_up.due_date,
+            customer_id=follow_up.customer_id,
+            priority=follow_up.priority,
+        ),
+        actor["email"],
+    )
     return ApprovalExecuteResponse(status="approved", message="Công việc đã được tạo thành công.", task=task)
 
 
-@app.get("/api/audit-logs")
+@app.post("/api/approvals/reject", response_model=ApprovalRejectResponse)
+def reject_approval(request: ApprovalRejectRequest, actor: dict = Depends(require_approver)) -> ApprovalRejectResponse:
+    if request.action not in SUPPORTED_APPROVAL_ACTIONS:
+        raise HTTPException(status_code=400, detail="Unsupported approval action")
+    store.record_approval(request.action, {**request.payload, "reason": request.reason}, "rejected", actor["email"])
+    return ApprovalRejectResponse(status="rejected", message="Đề xuất đã bị từ chối. Không có dữ liệu nào được thay đổi.")
+
+
+@app.get("/api/audit-logs", response_model=list[AuditLog])
 def audit_logs(actor: dict = Depends(require_approver)) -> list[dict]:
     return store.list_audits()
 
 
-@app.get("/api/notifications")
+@app.get("/api/notifications", response_model=list[NotificationItem])
 def notifications(actor: dict = Depends(get_current_user)) -> list[dict]:
     return store.list_notifications()
 
 
-@app.get("/api/reports/operations")
-def operations_report(actor: dict = Depends(get_current_user)) -> dict:
-    customers = store.list_customers()
-    tasks = store.list_tasks()
-    return {
-        "customer_distribution": {status: sum(c.status == status for c in customers) for status in ("active", "at_risk", "lead")},
-        "task_distribution": {status: sum(t.status == status for t in tasks) for status in ("todo", "in_progress", "done")},
-        "owner_performance": [{"owner": owner, "portfolio_value": sum(c.value for c in customers if c.owner == owner), "customers": sum(c.owner == owner for c in customers)} for owner in sorted({c.owner for c in customers})],
-    }
+@app.get("/api/reports/operations", response_model=OperationsReport)
+def operations_report(actor: dict = Depends(get_current_user)) -> OperationsReport:
+    return metrics.operations_report(store.list_customers(), store.list_tasks())
