@@ -1,6 +1,25 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss";
+
+/* Tailwind 4 changed a few base styles; keep the look the app had on Tailwind 3. */
+@layer base {
+  *,
+  ::after,
+  ::before,
+  ::backdrop,
+  ::file-selector-button {
+    border-color: var(--color-gray-200, currentColor);
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: var(--color-gray-400);
+  }
+
+  button:not(:disabled),
+  [role="button"]:not(:disabled) {
+    cursor: pointer;
+  }
+}
 
 :root {
   --bg: #f5f6fa;
@@ -377,16 +396,16 @@ button {
   place-items: center;
   z-index: 1;
 }
-.ring {
+.orbit-ring {
   position: absolute;
   border: 1px solid #b6a8ff39;
   border-radius: 50%;
 }
-.ring-one {
+.orbit-ring-one {
   width: 145px;
   height: 145px;
 }
-.ring-two {
+.orbit-ring-two {
   width: 100px;
   height: 100px;
   border-color: #d1c9ff50;

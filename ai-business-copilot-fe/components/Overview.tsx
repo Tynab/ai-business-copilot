@@ -49,8 +49,8 @@ export function Overview({
           </button>
         </div>
         <div className="orbit-visual">
-          <div className="ring ring-one" />
-          <div className="ring ring-two" />
+          <div className="orbit-ring orbit-ring-one" />
+          <div className="orbit-ring orbit-ring-two" />
           <div className="core">
             <Bot size={30} />
           </div>
