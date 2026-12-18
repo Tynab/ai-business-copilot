@@ -2,6 +2,7 @@
 
 from datetime import date
 
+from . import clock
 from .models import (
     BusinessTask,
     Customer,
@@ -14,7 +15,7 @@ from .models import (
 
 
 def dashboard_metrics(customers: list[Customer], tasks: list[BusinessTask], today: date | None = None) -> DashboardMetrics:
-    today = today or date.today()
+    today = today or clock.today()
     open_tasks = [task for task in tasks if task.status != TaskStatus.done]
     return DashboardMetrics(
         revenue=sum(c.value for c in customers if c.status == CustomerStatus.active),
@@ -43,5 +44,5 @@ def operations_report(customers: list[Customer], tasks: list[BusinessTask]) -> O
 
 
 def overdue_tasks(tasks: list[BusinessTask], today: date | None = None) -> list[BusinessTask]:
-    today = today or date.today()
+    today = today or clock.today()
     return [task for task in tasks if task.status != TaskStatus.done and task.due_date < today]

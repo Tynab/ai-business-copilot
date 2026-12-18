@@ -2,12 +2,14 @@
 
 import json
 import logging
-from datetime import date, datetime, timedelta
+import secrets
+from datetime import date, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
 from pwdlib import PasswordHash
 
+from . import clock
 from .config import SETTINGS
 from .database import execute_many, session, sql
 from .models import BusinessTask, Customer, CustomerCreate, CustomerStatus, TaskCreate, TaskStatus
@@ -62,7 +64,7 @@ DEMO_USERS = (
 
 
 def _now() -> str:
-    return datetime.now().isoformat()
+    return clock.now_iso()
 
 
 def init_db() -> None:
@@ -77,18 +79,38 @@ def init_db() -> None:
         if _count(db, "users") == 0:
             if not SETTINGS.seed_user_password:
                 raise RuntimeError("Database chưa có người dùng: hãy đặt SEED_USER_PASSWORD để tạo tài khoản ban đầu")
-            password_hash = PasswordHash.recommended().hash(SETTINGS.seed_user_password)
-            execute_many(
-                db,
-                "INSERT INTO users(id,email,full_name,password_hash,role,is_active,created_at) VALUES(?,?,?,?,?,?,?)",
-                [(str(uuid4()), email, name, password_hash, role, 1, _now()) for email, name, role in DEMO_USERS],
-            )
-            if SETTINGS.seed_password_generated:
-                logger.warning(
-                    "Đã tạo tài khoản mẫu (%s) với mật khẩu ngẫu nhiên: %s. Đặt SEED_USER_PASSWORD để tự chọn mật khẩu.",
-                    ", ".join(email for email, _, _ in DEMO_USERS),
-                    SETTINGS.seed_user_password,
-                )
+            _seed_users(db)
+
+
+def _seed_users(db: Any) -> None:
+    """Create the admin, plus one account per demo role when demo data is on.
+
+    Every account gets its own password and its own salted hash, so knowing one
+    demo login never opens another. Generated passwords are logged once.
+    """
+    hasher = PasswordHash.recommended()
+    accounts = [(DEMO_USERS[0], SETTINGS.seed_user_password, SETTINGS.seed_password_generated)]
+    if SETTINGS.seed_demo_data:
+        for account in DEMO_USERS[1:]:
+            configured = SETTINGS.demo_user_passwords.get(account[2], "")
+            accounts.append((account, configured or secrets.token_urlsafe(12), not configured))
+
+    rows = []
+    generated = []
+    for (email, name, role), password, was_generated in accounts:
+        rows.append((str(uuid4()), email, name, hasher.hash(password), role, 1, _now()))
+        if was_generated:
+            generated.append(f"{email} / {password}")
+    execute_many(
+        db,
+        "INSERT INTO users(id,email,full_name,password_hash,role,is_active,created_at) VALUES(?,?,?,?,?,?,?)",
+        rows,
+    )
+    if generated:
+        logger.warning(
+            "Đã tạo tài khoản với mật khẩu ngẫu nhiên (chỉ hiện một lần, hãy đổi sau khi đăng nhập): %s",
+            "; ".join(generated),
+        )
 
 
 def _count(db: Any, table: str) -> int:
@@ -96,7 +118,7 @@ def _count(db: Any, table: str) -> int:
 
 
 def seed(db: Any) -> None:
-    today = date.today()
+    today = clock.today()
     seed_customers = [
         Customer(
             name="Minh Anh",
@@ -329,39 +351,58 @@ def update_task_status(task_id: UUID, status: TaskStatus, actor: str = "system")
     return row_task(row)
 
 
-def record_approval(action: str, payload: dict, status: str, reviewer: str, task_id: UUID | None = None, db: Any | None = None) -> str:
+def create_pending_approval(action: str, payload: dict, requested_by: str) -> str:
+    """Store a Copilot proposal so it can be approved or rejected exactly once."""
     approval_id = str(uuid4())
-    now = _now()
-    values = (
-        approval_id,
-        action,
-        json.dumps(payload, ensure_ascii=False, default=str),
-        status,
-        "copilot",
-        reviewer,
-        now,
-        now,
-        str(task_id) if task_id else None,
-    )
-    query = sql(
-        "INSERT INTO approvals(id,action,payload,status,requested_by,reviewed_by,created_at,reviewed_at,task_id) VALUES(?,?,?,?,?,?,?,?,?)"
-    )
-    if db is None:
-        with session() as own_db:
-            own_db.execute(query, values)
-            _insert_audit(own_db, reviewer, f"approval.{status}", "approval", approval_id, {"action": action})
-    else:
-        db.execute(query, values)
-        _insert_audit(db, reviewer, f"approval.{status}", "approval", approval_id, {"action": action})
+    with session() as db:
+        db.execute(
+            sql("INSERT INTO approvals(id,action,payload,status,requested_by,created_at) VALUES(?,?,?,?,?,?)"),
+            (approval_id, action, json.dumps(payload, ensure_ascii=False, default=str), "pending", requested_by, _now()),
+        )
+        _insert_audit(db, requested_by, "approval.requested", "approval", approval_id, {"action": action})
     return approval_id
 
 
-def create_approved_task(action: str, payload: dict, task: TaskCreate, reviewer: str) -> BusinessTask:
-    """Create the task and its approval record in one transaction."""
+def get_approval(approval_id: UUID | str) -> dict | None:
     with session() as db:
+        row = db.execute(sql("SELECT * FROM approvals WHERE id=?"), (str(approval_id),)).fetchone()
+    if not row:
+        return None
+    return {**dict(row), "payload": json.loads(row["payload"])}
+
+
+def _claim_approval(db: Any, approval_id: str, status: str, reviewer: str, payload: dict | None = None) -> bool:
+    """Move a pending approval to its final status; False if someone already did."""
+    if payload is None:
+        cursor = db.execute(
+            sql("UPDATE approvals SET status=?, reviewed_by=?, reviewed_at=? WHERE id=? AND status='pending'"),
+            (status, reviewer, _now(), approval_id),
+        )
+    else:
+        cursor = db.execute(
+            sql("UPDATE approvals SET status=?, reviewed_by=?, reviewed_at=?, payload=? WHERE id=? AND status='pending'"),
+            (status, reviewer, _now(), json.dumps(payload, ensure_ascii=False, default=str), approval_id),
+        )
+    return cursor.rowcount == 1
+
+
+def approve_and_create_task(approval_id: UUID | str, payload: dict, task: TaskCreate, reviewer: str) -> BusinessTask | None:
+    """Approve and create the task in one transaction. None if the approval is no longer pending."""
+    with session() as db:
+        if not _claim_approval(db, str(approval_id), "approved", reviewer, payload):
+            return None
         created = add_task(task, reviewer, db=db)
-        record_approval(action, payload, "approved", reviewer, created.id, db=db)
+        db.execute(sql("UPDATE approvals SET task_id=? WHERE id=?"), (str(created.id), str(approval_id)))
+        _insert_audit(db, reviewer, "approval.approved", "approval", str(approval_id), {"task_id": str(created.id)})
     return created
+
+
+def reject_approval(approval_id: UUID | str, reason: str, reviewer: str) -> bool:
+    with session() as db:
+        if not _claim_approval(db, str(approval_id), "rejected", reviewer):
+            return False
+        _insert_audit(db, reviewer, "approval.rejected", "approval", str(approval_id), {"reason": reason})
+    return True
 
 
 def add_audit(actor: str, action: str, entity_type: str, entity_id: str | None, details: dict) -> None:
@@ -410,3 +451,9 @@ def get_user_by_id(user_id: str) -> dict | None:
     with session() as db:
         row = db.execute(sql("SELECT * FROM users WHERE id=?"), (user_id,)).fetchone()
     return dict(row) if row else None
+
+
+def set_password_hash(user_id: str, password_hash: str, actor: str) -> None:
+    with session() as db:
+        db.execute(sql("UPDATE users SET password_hash=? WHERE id=?"), (password_hash, user_id))
+        _insert_audit(db, actor, "auth.password_changed", "user", user_id, {})

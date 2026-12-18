@@ -5,6 +5,8 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from . import clock
+
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 LongText = Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)]
 Email = Annotated[
@@ -51,7 +53,7 @@ class CustomerCreate(BaseModel):
     phone: Annotated[str, StringConstraints(strip_whitespace=True, max_length=32)] = ""
     status: CustomerStatus = CustomerStatus.lead
     value: int = Field(default=0, ge=0, le=10**15)
-    last_contact: date = Field(default_factory=date.today)
+    last_contact: date = Field(default_factory=clock.today)
     owner: ShortText = "Chưa phân công"
 
 
@@ -109,6 +111,8 @@ class ToolTrace(BaseModel):
 
 
 class ApprovalProposal(BaseModel):
+    # Server-side id of the stored proposal; approve/reject refer to it.
+    id: str
     action: str
     payload: dict
     reason: str
@@ -127,7 +131,7 @@ class CopilotResponse(BaseModel):
     traces: list[ToolTrace] = Field(default_factory=list)
     approval: ApprovalProposal | None = None
     visualizations: list[Visualization] = Field(default_factory=list)
-    created_at: datetime = Field(default_factory=datetime.now)
+    created_at: datetime = Field(default_factory=clock.utc_now)
 
 
 class FollowUpTaskPayload(BaseModel):
@@ -143,14 +147,25 @@ class FollowUpTaskPayload(BaseModel):
     priority: TaskPriority = TaskPriority.high
 
 
+class FollowUpEdits(BaseModel):
+    """Fields a reviewer may change before approving. The target customer is fixed by the proposal."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: ShortText | None = None
+    description: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)] | None = None
+    assignee: ShortText | None = None
+    due_date: date | None = None
+    priority: TaskPriority | None = None
+
+
 class ApprovalExecuteRequest(BaseModel):
-    action: str
-    payload: dict
+    approval_id: UUID
+    changes: FollowUpEdits = Field(default_factory=FollowUpEdits)
 
 
 class ApprovalRejectRequest(BaseModel):
-    action: str
-    payload: dict = Field(default_factory=dict)
+    approval_id: UUID
     reason: LongText = ""
 
 
@@ -169,6 +184,11 @@ class LoginRequest(BaseModel):
     email: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=254)]
     # Upper bound keeps an attacker from making argon2 hash megabyte-long inputs.
     password: Annotated[str, StringConstraints(min_length=1, max_length=128)]
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: Annotated[str, StringConstraints(min_length=1, max_length=128)]
+    new_password: Annotated[str, StringConstraints(min_length=12, max_length=128)]
 
 
 class SessionUser(BaseModel):

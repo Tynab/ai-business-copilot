@@ -52,20 +52,60 @@ def test_rate_limiter_blocks_and_expires():
     now = [1000.0]
     limiter = LoginRateLimiter(max_attempts=3, window_seconds=60, clock=lambda: now[0])
     for _ in range(3):
-        assert limiter.retry_after("k") == 0
-        limiter.register_failure("k")
-    assert limiter.retry_after("k") > 0
-    assert limiter.retry_after("other") == 0
+        assert limiter.acquire("k") == 0
+    assert limiter.acquire("k") > 0
+    assert limiter.acquire("other") == 0
     now[0] += 61
-    assert limiter.retry_after("k") == 0
+    assert limiter.acquire("k") == 0
 
 
 def test_rate_limiter_reset():
     limiter = LoginRateLimiter(max_attempts=1, window_seconds=60)
-    limiter.register_failure("k")
-    assert limiter.retry_after("k") > 0
+    assert limiter.acquire("k") == 0
+    assert limiter.acquire("k") > 0
     limiter.reset("k")
-    assert limiter.retry_after("k") == 0
+    assert limiter.acquire("k") == 0
+
+
+def test_rate_limiter_memory_is_bounded():
+    now = [0.0]
+    limiter = LoginRateLimiter(max_attempts=5, window_seconds=60, clock=lambda: now[0], max_keys=100)
+    for index in range(1000):
+        limiter.acquire(f"random-{index}@example.com")
+    assert len(limiter) <= 100
+    now[0] += 61
+    limiter.acquire("late")
+    assert len(limiter) <= 100
+
+
+def test_business_timezone_setting():
+    assert load_settings({}).business_timezone == "Asia/Ho_Chi_Minh"
+    assert load_settings({"BUSINESS_TIMEZONE": "Europe/Paris"}).business_timezone == "Europe/Paris"
+    with pytest.raises(RuntimeError, match="BUSINESS_TIMEZONE"):
+        load_settings({"BUSINESS_TIMEZONE": "Mars/Olympus"})
+
+
+def test_demo_role_passwords_are_read_per_role():
+    settings = load_settings({"SEED_PASSWORD_VIEWER": "viewer-secret-123"})
+    assert settings.demo_user_passwords == {"manager": "", "sales": "", "viewer": "viewer-secret-123"}
+
+
+def test_timestamps_are_utc_and_dates_use_business_timezone(monkeypatch):
+    from datetime import UTC, datetime
+
+    from app import clock
+
+    assert datetime.fromisoformat(clock.now_iso()).utcoffset().total_seconds() == 0
+    # 20:00 UTC on Dec 31 is already Jan 1 in Vietnam.
+    fixed = datetime(2026, 12, 31, 20, 0, tzinfo=UTC)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed.astimezone(tz) if tz else fixed.replace(tzinfo=None)
+
+    monkeypatch.setattr(clock, "datetime", FrozenDateTime)
+    assert clock.today().isoformat() == "2027-01-01"
 
 
 def test_seed_requires_password_when_missing(monkeypatch):
@@ -79,6 +119,20 @@ def test_seed_requires_password_when_missing(monkeypatch):
     monkeypatch.setattr(store, "SETTINGS", replace(SETTINGS, seed_user_password=None))
     with pytest.raises(RuntimeError, match="SEED_USER_PASSWORD"):
         store.init_db()
+
+
+def test_demo_roles_only_seeded_with_demo_data(monkeypatch):
+    from dataclasses import replace
+
+    from app import database, store
+    from app.config import SETTINGS
+
+    with database.session() as db:
+        db.execute("DELETE FROM users")
+    monkeypatch.setattr(store, "SETTINGS", replace(SETTINGS, seed_demo_data=False))
+    store.init_db()
+    assert store.get_user_by_email("admin@orbit.local")
+    assert store.get_user_by_email("viewer@orbit.local") is None
 
 
 def test_generated_seed_password_is_logged_once(monkeypatch, caplog):

@@ -1,6 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 
-from tests.conftest import TEST_PASSWORD, future, past
+from app import store
+from tests.conftest import TEST_PASSWORD, TEST_PASSWORDS, future, past
 
 PROTECTED_ENDPOINTS = [
     ("get", "/api/auth/me"),
@@ -15,6 +18,8 @@ PROTECTED_ENDPOINTS = [
     ("post", "/api/tasks"),
     ("post", "/api/approvals/execute"),
     ("post", "/api/approvals/reject"),
+    ("post", "/api/auth/password"),
+    ("patch", "/api/tasks/00000000-0000-0000-0000-000000000000/status?status=done"),
 ]
 
 
@@ -42,6 +47,9 @@ def test_health(client):
 @pytest.mark.parametrize(("method", "path"), PROTECTED_ENDPOINTS)
 def test_endpoints_require_login(client, method, path):
     response = getattr(client, method)(path, **({"json": {}} if method == "post" else {}))
+    assert response.status_code == 401
+    client.cookies.set("orbit_session", "not-a-token")
+    response = client.request(method.upper(), path)
     assert response.status_code == 401
 
 
@@ -102,7 +110,71 @@ def test_login_is_rate_limited_after_repeated_failures(client):
     assert blocked.status_code == 429
     assert int(blocked.headers["retry-after"]) > 0
     # Another account from the same address is not affected.
-    assert client.post("/api/auth/login", json={"email": "viewer@orbit.local", "password": TEST_PASSWORD}).status_code == 200
+    assert client.post("/api/auth/login", json={"email": "viewer@orbit.local", "password": TEST_PASSWORDS["viewer"]}).status_code == 200
+
+
+def test_concurrent_wrong_passwords_cannot_bypass_the_limit(client):
+    def attempt(_):
+        return client.post("/api/auth/login", json={"email": "admin@orbit.local", "password": "wrong"}).status_code
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        statuses = list(pool.map(attempt, range(20)))
+    assert statuses.count(401) == 5
+    assert statuses.count(429) == 15
+
+
+def test_known_browser_is_not_locked_out_by_someone_else(client):
+    first = client.post("/api/auth/login", json={"email": "admin@orbit.local", "password": TEST_PASSWORD})
+    assert first.status_code == 200
+    device = first.cookies.get("orbit_device")
+    assert device
+    client.post("/api/auth/logout")
+    client.cookies.clear()
+
+    # An attacker without the device cookie exhausts the shared budget ...
+    for _ in range(5):
+        client.post("/api/auth/login", json={"email": "admin@orbit.local", "password": "wrong"})
+    assert client.post("/api/auth/login", json={"email": "admin@orbit.local", "password": TEST_PASSWORD}).status_code == 429
+
+    # ... but the owner's browser still signs in.
+    client.cookies.clear()
+    client.cookies.set("orbit_device", device)
+    owner = client.post("/api/auth/login", json={"email": "admin@orbit.local", "password": TEST_PASSWORD})
+    assert owner.status_code == 200
+
+
+def test_device_cookie_for_another_account_gives_no_separate_budget(client):
+    viewer = client.post("/api/auth/login", json={"email": "viewer@orbit.local", "password": TEST_PASSWORDS["viewer"]})
+    device = viewer.cookies.get("orbit_device")
+    client.cookies.clear()
+    for _ in range(5):
+        client.post("/api/auth/login", json={"email": "admin@orbit.local", "password": "wrong"})
+    client.cookies.set("orbit_device", device)
+    blocked = client.post("/api/auth/login", json={"email": "admin@orbit.local", "password": TEST_PASSWORD})
+    assert blocked.status_code == 429
+
+
+def test_demo_accounts_have_separate_passwords(client):
+    assert client.post("/api/auth/login", json={"email": "admin@orbit.local", "password": TEST_PASSWORDS["viewer"]}).status_code == 401
+    hashes = set()
+    for role in TEST_PASSWORDS:
+        hashes.add(store.get_user_by_email(f"{role}@orbit.local")["password_hash"])
+    assert len(hashes) == 4
+
+
+def test_change_password(client, login):
+    login("sales")
+    new_password = "a-brand-new-password-123"
+    assert client.post("/api/auth/password", json={"current_password": "wrong", "new_password": new_password}).status_code == 400
+    too_short = client.post("/api/auth/password", json={"current_password": TEST_PASSWORDS["sales"], "new_password": "short"})
+    assert too_short.status_code == 422
+    same = {"current_password": TEST_PASSWORDS["sales"], "new_password": TEST_PASSWORDS["sales"]}
+    assert client.post("/api/auth/password", json=same).status_code == 400
+    ok = client.post("/api/auth/password", json={"current_password": TEST_PASSWORDS["sales"], "new_password": new_password})
+    assert ok.status_code == 204
+    client.cookies.clear()
+    assert client.post("/api/auth/login", json={"email": "sales@orbit.local", "password": TEST_PASSWORDS["sales"]}).status_code == 401
+    assert client.post("/api/auth/login", json={"email": "sales@orbit.local", "password": new_password}).status_code == 200
 
 
 def test_rate_limit_ignores_forged_forwarding_headers_and_email_case(client):
@@ -202,65 +274,112 @@ def test_sales_can_write_but_not_approve(client, login):
     login("sales")
     customer_id = client.get("/api/customers").json()[0]["id"]
     assert client.post("/api/tasks", json={"title": "Sales task", "due_date": future(), "assignee": "Hoàng Nam"}).status_code == 201
-    response = client.post("/api/approvals/execute", json={"action": "create_follow_up_task", "payload": follow_up_payload(customer_id)})
-    assert response.status_code == 403
+    approval_id = pending_approval(customer_id)
+    assert client.post("/api/approvals/execute", json={"approval_id": approval_id}).status_code == 403
+    assert client.post("/api/approvals/reject", json={"approval_id": approval_id}).status_code == 403
+    assert store.get_approval(approval_id)["status"] == "pending"
+
+
+def pending_approval(customer_id: str, requested_by: str = "sales@orbit.local", **overrides) -> str:
+    """Store a proposal the way the Copilot does and return its id."""
+    payload = follow_up_payload(customer_id, customer_name="Nova Retail", **overrides)
+    return store.create_pending_approval("create_follow_up_task", payload, requested_by)
 
 
 def test_execute_follow_up_approval(admin):
     customer_id = admin.get("/api/customers").json()[0]["id"]
-    response = admin.post(
-        "/api/approvals/execute",
-        json={"action": "create_follow_up_task", "payload": follow_up_payload(customer_id, customer_name="Nova Retail")},
-    )
+    approval_id = pending_approval(customer_id)
+    response = admin.post("/api/approvals/execute", json={"approval_id": approval_id, "changes": {"assignee": "Hoàng Nam"}})
     assert response.status_code == 201
     body = response.json()
     assert body["status"] == "approved"
     assert body["task"]["title"] == "Follow-up approval test"
+    assert body["task"]["assignee"] == "Hoàng Nam"
     assert body["task"]["priority"] == "high"
     assert any(t["id"] == body["task"]["id"] for t in admin.get("/api/tasks").json())
+    stored = store.get_approval(approval_id)
+    assert stored["status"] == "approved"
+    assert stored["requested_by"] == "sales@orbit.local"
+    assert stored["reviewed_by"] == "admin@orbit.local"
+    assert stored["task_id"] == body["task"]["id"]
     actions = {a["action"] for a in admin.get("/api/audit-logs").json()}
-    assert {"task.created", "approval.approved"} <= actions
+    assert {"approval.requested", "task.created", "approval.approved"} <= actions
+
+
+def test_approval_cannot_be_replayed(admin):
+    customer_id = admin.get("/api/customers").json()[0]["id"]
+    approval_id = pending_approval(customer_id)
+    tasks_before = len(admin.get("/api/tasks").json())
+    assert admin.post("/api/approvals/execute", json={"approval_id": approval_id}).status_code == 201
+    assert admin.post("/api/approvals/execute", json={"approval_id": approval_id}).status_code == 409
+    assert admin.post("/api/approvals/reject", json={"approval_id": approval_id}).status_code == 409
+    assert len(admin.get("/api/tasks").json()) == tasks_before + 1
+
+
+def test_concurrent_approvals_create_one_task(admin):
+    customer_id = admin.get("/api/customers").json()[0]["id"]
+    approval_id = pending_approval(customer_id)
+    tasks_before = len(admin.get("/api/tasks").json())
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        statuses = list(pool.map(lambda _: admin.post("/api/approvals/execute", json={"approval_id": approval_id}).status_code, range(5)))
+    assert statuses.count(201) == 1
+    assert len(admin.get("/api/tasks").json()) == tasks_before + 1
+
+
+def test_reviewer_cannot_change_the_target_customer(admin):
+    customers = admin.get("/api/customers").json()
+    approval_id = pending_approval(customers[0]["id"])
+    response = admin.post("/api/approvals/execute", json={"approval_id": approval_id, "changes": {"customer_id": customers[1]["id"]}})
+    assert response.status_code == 422
 
 
 @pytest.mark.parametrize(
-    ("overrides", "status"),
+    ("changes", "status"),
     [
         ({"due_date": past()}, 422),
         ({"title": ""}, 422),
         ({"priority": "whenever"}, 422),
         ({"due_date": "not-a-date"}, 422),
-        ({"customer_id": "not-a-uuid"}, 422),
-        ({"customer_id": "00000000-0000-0000-0000-000000000000"}, 404),
     ],
 )
-def test_execute_approval_validation(admin, overrides, status):
-    payload = follow_up_payload(admin.get("/api/customers").json()[0]["id"])
-    payload.update(overrides)
-    response = admin.post("/api/approvals/execute", json={"action": "create_follow_up_task", "payload": payload})
+def test_execute_approval_validation(admin, changes, status):
+    approval_id = pending_approval(admin.get("/api/customers").json()[0]["id"])
+    response = admin.post("/api/approvals/execute", json={"approval_id": approval_id, "changes": changes})
     assert response.status_code == status
+    assert store.get_approval(approval_id)["status"] == "pending"
 
 
-def test_execute_approval_missing_fields(admin):
-    response = admin.post("/api/approvals/execute", json={"action": "create_follow_up_task", "payload": {}})
+def test_execute_approval_for_deleted_customer(admin):
+    approval_id = pending_approval("00000000-0000-0000-0000-000000000000")
+    assert admin.post("/api/approvals/execute", json={"approval_id": approval_id}).status_code == 404
+
+
+def test_execute_approval_with_incomplete_proposal(admin):
+    approval_id = store.create_pending_approval("create_follow_up_task", {}, "sales@orbit.local")
+    response = admin.post("/api/approvals/execute", json={"approval_id": approval_id})
     assert response.status_code == 422
     assert "assignee" in response.json()["detail"]
 
 
-def test_unsupported_approval_action(admin):
-    assert admin.post("/api/approvals/execute", json={"action": "delete_everything", "payload": {}}).status_code == 400
-    assert admin.post("/api/approvals/reject", json={"action": "delete_everything"}).status_code == 400
+def test_unknown_or_unsupported_approval(admin):
+    missing = "00000000-0000-0000-0000-000000000000"
+    assert admin.post("/api/approvals/execute", json={"approval_id": missing}).status_code == 404
+    assert admin.post("/api/approvals/reject", json={"approval_id": missing}).status_code == 404
+    approval_id = store.create_pending_approval("delete_everything", {}, "sales@orbit.local")
+    assert admin.post("/api/approvals/execute", json={"approval_id": approval_id}).status_code == 400
+    assert admin.post("/api/approvals/reject", json={"approval_id": approval_id}).status_code == 400
 
 
 def test_reject_approval_is_recorded(admin):
-    customer_id = admin.get("/api/customers").json()[0]["id"]
+    approval_id = pending_approval(admin.get("/api/customers").json()[0]["id"])
     tasks_before = len(admin.get("/api/tasks").json())
-    response = admin.post(
-        "/api/approvals/reject", json={"action": "create_follow_up_task", "payload": follow_up_payload(customer_id), "reason": "Chưa cần"}
-    )
+    response = admin.post("/api/approvals/reject", json={"approval_id": approval_id, "reason": "Chưa cần"})
     assert response.status_code == 200
     assert response.json()["status"] == "rejected"
     assert len(admin.get("/api/tasks").json()) == tasks_before
-    assert any(a["action"] == "approval.rejected" for a in admin.get("/api/audit-logs").json())
+    assert store.get_approval(approval_id)["status"] == "rejected"
+    rejected = [a for a in admin.get("/api/audit-logs").json() if a["action"] == "approval.rejected"]
+    assert rejected and rejected[0]["details"]["reason"] == "Chưa cần"
 
 
 def test_reports_and_notifications(admin):
@@ -303,3 +422,29 @@ def test_copilot_report_charts(admin):
 @pytest.mark.parametrize("message", ["", "   ", "x" * 2001])
 def test_copilot_rejects_empty_or_long_messages(admin, message):
     assert admin.post("/api/copilot", json={"message": message}).status_code == 422
+
+
+def test_copilot_has_a_per_user_budget(client, login, monkeypatch):
+    from app import main
+
+    monkeypatch.setattr(main, "copilot_limiter", main.LoginRateLimiter(2, 600))
+    login("viewer")
+    for _ in range(2):
+        assert client.post("/api/copilot", json={"message": "Tóm tắt"}).status_code == 200
+    blocked = client.post("/api/copilot", json={"message": "Tóm tắt"})
+    assert blocked.status_code == 429
+    assert int(blocked.headers["retry-after"]) > 0
+
+
+def test_copilot_rejects_work_when_all_slots_are_busy(client, login, monkeypatch):
+    import threading
+
+    from app import main
+
+    slots = threading.BoundedSemaphore(1)
+    slots.acquire()
+    monkeypatch.setattr(main, "_copilot_slots", slots)
+    login("viewer")
+    assert client.post("/api/copilot", json={"message": "Tóm tắt"}).status_code == 503
+    slots.release()
+    assert client.post("/api/copilot", json={"message": "Tóm tắt"}).status_code == 200
